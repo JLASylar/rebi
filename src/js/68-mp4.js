@@ -172,14 +172,17 @@ const MP4 = (() => {
     out.set(payload, 8);
     return out;
   };
-  /** 一串 32 位整数（负数照 int32 写） */
-  const u32s = (...values) => {
+  // 样本表一律整个数组传进来，不要用 ...展开：展开的每一项都是一个函数参数，
+  // Chrome 的上限约 12 万个，长片的样本数一多就「Maximum call stack size exceeded」
+  /** 一个数组的 32 位整数（负数照 int32 写） */
+  const u32Table = (values) => {
     const out = new Uint8Array(values.length * 4);
     const view = new DataView(out.buffer);
     values.forEach((value, i) => view.setUint32(i * 4, value >>> 0));
     return out;
   };
-  const u64s = (...values) => {
+  /** 一个数组的 64 位整数 */
+  const u64Table = (values) => {
     const out = new Uint8Array(values.length * 8);
     const view = new DataView(out.buffer);
     values.forEach((value, i) => {
@@ -188,6 +191,9 @@ const MP4 = (() => {
     });
     return out;
   };
+  /** 直接列出来的几个字段用这两个 */
+  const u32s = (...values) => u32Table(values);
+  const u64s = (...values) => u64Table(values);
   const fullBox = (type, version, flags, ...parts) => box(type, u32s(((version << 24) | flags) >>> 0), ...parts);
   /** 相邻相同的值合并成 [次数, 值] */
   const runLength = (values) => {
@@ -255,12 +261,20 @@ const MP4 = (() => {
         const stbl = box(
           'stbl',
           track.stsd,
-          fullBox('stts', 0, 0, u32s(stts.length, ...stts.flat())),
-          ctts && fullBox('ctts', cttsVersion, 0, u32s(ctts.length, ...ctts.flat())),
-          syncs && fullBox('stss', 0, 0, u32s(syncs.length, ...syncs)),
-          fullBox('stsc', 0, 0, u32s(stsc.length, ...stsc.flatMap(([firstChunk, count]) => [firstChunk, count, 1]))),
-          fullBox('stsz', 0, 0, u32s(0, samples.length, ...samples.map((sample) => sample.size))),
-          large ? fullBox('co64', 0, 0, u32s(offsets.length), u64s(...offsets)) : fullBox('stco', 0, 0, u32s(offsets.length, ...offsets)),
+          fullBox('stts', 0, 0, u32s(stts.length), u32Table(stts.flat())),
+          ctts && fullBox('ctts', cttsVersion, 0, u32s(ctts.length), u32Table(ctts.flat())),
+          syncs && fullBox('stss', 0, 0, u32s(syncs.length), u32Table(syncs)),
+          fullBox(
+            'stsc',
+            0,
+            0,
+            u32s(stsc.length),
+            u32Table(stsc.flatMap(([firstChunk, count]) => [firstChunk, count, 1])),
+          ),
+          fullBox('stsz', 0, 0, u32s(0, samples.length), u32Table(samples.map((sample) => sample.size))),
+          large
+            ? fullBox('co64', 0, 0, u32s(offsets.length), u64Table(offsets))
+            : fullBox('stco', 0, 0, u32s(offsets.length), u32Table(offsets)),
         );
         const dinf = track.dinf || box('dinf', fullBox('dref', 0, 0, u32s(1), fullBox('url ', 0, 1)));
         const mediaDuration = track.duration;

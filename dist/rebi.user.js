@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Re:Bi 比利重啟
 // @namespace    https://space.bilibili.com/5094278
-// @version      1.2.3
+// @version      1.2.4
 // @author       蘋果大王
 // @description  B站寬屏、大寶鑑首頁、淨化、評論區 IP 屬地與性別、用戶備註、直播淨化、彈幕查詢、自訂快捷鍵、標題屏蔽詞
 // @name:zh-CN   Re:Bi 比利重启
@@ -48,7 +48,7 @@
 (function () {
   'use strict';
 
-  const BUILD = {"name": "Re:Bi", "version": "1.2.3", "author": "蘋果大王", "homepage": "https://space.bilibili.com/5094278", "target": "userscript", "download": true};
+  const BUILD = {"name": "Re:Bi", "version": "1.2.4", "author": "蘋果大王", "homepage": "https://space.bilibili.com/5094278", "target": "userscript", "download": true};
 
   const STYLES = {
     base: `:root {
@@ -9105,13 +9105,14 @@
       return out;
     };
 
-    const u32s = (...values) => {
+    const u32Table = (values) => {
       const out = new Uint8Array(values.length * 4);
       const view = new DataView(out.buffer);
       values.forEach((value, i) => view.setUint32(i * 4, value >>> 0));
       return out;
     };
-    const u64s = (...values) => {
+
+    const u64Table = (values) => {
       const out = new Uint8Array(values.length * 8);
       const view = new DataView(out.buffer);
       values.forEach((value, i) => {
@@ -9120,6 +9121,9 @@
       });
       return out;
     };
+
+    const u32s = (...values) => u32Table(values);
+    const u64s = (...values) => u64Table(values);
     const fullBox = (type, version, flags, ...parts) => box(type, u32s(((version << 24) | flags) >>> 0), ...parts);
 
     const runLength = (values) => {
@@ -9181,12 +9185,20 @@
           const stbl = box(
             'stbl',
             track.stsd,
-            fullBox('stts', 0, 0, u32s(stts.length, ...stts.flat())),
-            ctts && fullBox('ctts', cttsVersion, 0, u32s(ctts.length, ...ctts.flat())),
-            syncs && fullBox('stss', 0, 0, u32s(syncs.length, ...syncs)),
-            fullBox('stsc', 0, 0, u32s(stsc.length, ...stsc.flatMap(([firstChunk, count]) => [firstChunk, count, 1]))),
-            fullBox('stsz', 0, 0, u32s(0, samples.length, ...samples.map((sample) => sample.size))),
-            large ? fullBox('co64', 0, 0, u32s(offsets.length), u64s(...offsets)) : fullBox('stco', 0, 0, u32s(offsets.length, ...offsets)),
+            fullBox('stts', 0, 0, u32s(stts.length), u32Table(stts.flat())),
+            ctts && fullBox('ctts', cttsVersion, 0, u32s(ctts.length), u32Table(ctts.flat())),
+            syncs && fullBox('stss', 0, 0, u32s(syncs.length), u32Table(syncs)),
+            fullBox(
+              'stsc',
+              0,
+              0,
+              u32s(stsc.length),
+              u32Table(stsc.flatMap(([firstChunk, count]) => [firstChunk, count, 1])),
+            ),
+            fullBox('stsz', 0, 0, u32s(0, samples.length), u32Table(samples.map((sample) => sample.size))),
+            large
+              ? fullBox('co64', 0, 0, u32s(offsets.length), u64Table(offsets))
+              : fullBox('stco', 0, 0, u32s(offsets.length), u32Table(offsets)),
           );
           const dinf = track.dinf || box('dinf', fullBox('dref', 0, 0, u32s(1), fullBox('url ', 0, 1)));
           const mediaDuration = track.duration;
@@ -9330,17 +9342,25 @@
       .sort((a, b) => /mcdn|szbdyd/.test(a) - /mcdn|szbdyd/.test(b));
 
   const downloadStream = async (urls, onBytes, signal) => {
+    const own = new AbortController();
+    const stop = () => own.abort();
+    if (signal.aborted) stop();
+    signal.addEventListener('abort', stop);
     const pieces = [];
+    let whole = null;
     let end = Infinity;
     let next = 0;
     let total = 0;
     const fetchPiece = async (index) => {
       const from = index * DL_CHUNK;
       for (let attempt = 0; attempt < urls.length * 2; attempt++) {
-        if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+        if (own.signal.aborted) throw new DOMException('aborted', 'AbortError');
         const url = urls[attempt % urls.length];
         try {
-          const response = await fetch(url, { headers: { Range: `bytes=${from}-${from + DL_CHUNK - 1}` }, signal });
+          const response = await fetch(url, {
+            headers: { Range: `bytes=${from}-${from + DL_CHUNK - 1}` },
+            signal: own.signal,
+          });
           if (response.status === 416) return null;
           if (response.status !== 206 && response.status !== 200) throw new Error(`HTTP ${response.status}`);
           const bytes = new Uint8Array(await response.arrayBuffer());
@@ -9357,13 +9377,18 @@
     const worker = async () => {
       while (next < end) {
         const index = next++;
-        const bytes = await fetchPiece(index);
+        let bytes;
+        try {
+          bytes = await fetchPiece(index);
+        } catch (error) {
+          if (whole) return;
+          throw error;
+        }
+        if (whole) return;
         if (bytes?.whole) {
-          pieces.length = 0;
-          pieces[0] = bytes.whole;
-          end = 0;
-          onBytes(bytes.whole.length - total);
-          total = bytes.whole.length;
+          whole = bytes.whole;
+          onBytes(whole.length - total);
+          stop();
           return;
         }
         if (!bytes || bytes.length < DL_CHUNK) end = Math.min(end, index + 1);
@@ -9374,12 +9399,28 @@
         }
       }
     };
-    await Promise.all(Array.from({ length: DL_PARALLEL }, worker));
+    try {
+      await Promise.all(Array.from({ length: DL_PARALLEL }, worker));
+    } finally {
+      stop();
+      signal.removeEventListener('abort', stop);
+    }
+
+    if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+    if (whole) return whole.buffer;
     const used = pieces.filter(Boolean);
     const out = new Uint8Array(used.reduce((sum, piece) => sum + piece.length, 0));
     let at = 0;
     for (const piece of used) out.set(piece, at), (at += piece.length);
     return out.buffer;
+  };
+
+  const downloadStreams = async (streams, onBytes, controller) => {
+    try {
+      return await Promise.all(streams.map((stream) => downloadStream(streamUrls(stream), onBytes, controller.signal)));
+    } finally {
+      controller.abort();
+    }
   };
 
   const formatBytes = (bytes) =>
@@ -9442,18 +9483,11 @@
       place();
       render();
       try {
-        const buffers = await Promise.all(
-          streams.map((stream) =>
-            downloadStream(
-              streamUrls(stream),
-              (bytes) => {
-                received += bytes;
-                render();
-              },
-              controller.signal,
-            ),
-          ),
-        );
+        const onBytes = (bytes) => {
+          received += bytes;
+          render();
+        };
+        const buffers = await downloadStreams(streams, onBytes, controller);
         phase = t('合成中');
         render();
 

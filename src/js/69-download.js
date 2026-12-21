@@ -96,17 +96,26 @@ const streamUrls = (stream) =>
  * 文件多大事先不知道（跨域时拿不到 Content-Range）：一段一段往后要，回来的比要的短、或者 416 就是到底了。
  */
 const downloadStream = async (urls, onBytes, signal) => {
+  // 这条流自己的取消开关：外面取消、拿到整份、或者有一段彻底失败时，把其余在途的段都停掉
+  const own = new AbortController();
+  const stop = () => own.abort();
+  if (signal.aborted) stop();
+  signal.addEventListener('abort', stop);
   const pieces = [];
+  let whole = null; // 服务器不认 Range 时回传的整份内容
   let end = Infinity;
   let next = 0;
   let total = 0;
   const fetchPiece = async (index) => {
     const from = index * DL_CHUNK;
     for (let attempt = 0; attempt < urls.length * 2; attempt++) {
-      if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+      if (own.signal.aborted) throw new DOMException('aborted', 'AbortError');
       const url = urls[attempt % urls.length];
       try {
-        const response = await fetch(url, { headers: { Range: `bytes=${from}-${from + DL_CHUNK - 1}` }, signal });
+        const response = await fetch(url, {
+          headers: { Range: `bytes=${from}-${from + DL_CHUNK - 1}` },
+          signal: own.signal,
+        });
         if (response.status === 416) return null;
         if (response.status !== 206 && response.status !== 200) throw new Error(`HTTP ${response.status}`);
         const bytes = new Uint8Array(await response.arrayBuffer());
@@ -123,13 +132,18 @@ const downloadStream = async (urls, onBytes, signal) => {
   const worker = async () => {
     while (next < end) {
       const index = next++;
-      const bytes = await fetchPiece(index);
+      let bytes;
+      try {
+        bytes = await fetchPiece(index);
+      } catch (error) {
+        if (whole) return; // 整份已经到手，这一段是被停掉的（或者失败了也无所谓）
+        throw error;
+      }
+      if (whole) return; // 晚到的段不能再收，否则会接在整份后面
       if (bytes?.whole) {
-        pieces.length = 0;
-        pieces[0] = bytes.whole;
-        end = 0;
-        onBytes(bytes.whole.length - total);
-        total = bytes.whole.length;
+        whole = bytes.whole;
+        onBytes(whole.length - total);
+        stop();
         return;
       }
       if (!bytes || bytes.length < DL_CHUNK) end = Math.min(end, index + 1);
@@ -140,12 +154,29 @@ const downloadStream = async (urls, onBytes, signal) => {
       }
     }
   };
-  await Promise.all(Array.from({ length: DL_PARALLEL }, worker));
+  try {
+    await Promise.all(Array.from({ length: DL_PARALLEL }, worker));
+  } finally {
+    stop();
+    signal.removeEventListener('abort', stop);
+  }
+  // 整份到手后、其他段收尾前按了取消：照样算取消
+  if (signal.aborted) throw new DOMException('aborted', 'AbortError');
+  if (whole) return whole.buffer;
   const used = pieces.filter(Boolean);
   const out = new Uint8Array(used.reduce((sum, piece) => sum + piece.length, 0));
   let at = 0;
   for (const piece of used) out.set(piece, at), (at += piece.length);
   return out.buffer;
+};
+
+/** 同时下载几条流（影片和音讯），按原来的次序返回各自的内容。有一条失败就把其余的也停掉，免得白白下完 */
+const downloadStreams = async (streams, onBytes, controller) => {
+  try {
+    return await Promise.all(streams.map((stream) => downloadStream(streamUrls(stream), onBytes, controller.signal)));
+  } finally {
+    controller.abort();
+  }
 };
 
 const formatBytes = (bytes) =>
@@ -208,18 +239,11 @@ function setupDownload() {
     place();
     render();
     try {
-      const buffers = await Promise.all(
-        streams.map((stream) =>
-          downloadStream(
-            streamUrls(stream),
-            (bytes) => {
-              received += bytes;
-              render();
-            },
-            controller.signal,
-          ),
-        ),
-      );
+      const onBytes = (bytes) => {
+        received += bytes;
+        render();
+      };
+      const buffers = await downloadStreams(streams, onBytes, controller);
       phase = t('合成中');
       render();
       // 让「合成中」先画出来再开始算
